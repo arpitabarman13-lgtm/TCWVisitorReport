@@ -45,11 +45,18 @@ REQUIRED_VR_COLS = [VR_DATE, VR_CARD, VR_CHECKIN, VR_CHECKOUT, VR_DURATION,
                     VR_VISITOR, VR_EMAIL, VR_HOST, VR_COMPANY, VR_PURPOSE]
 
 # Card Allocation columns  (trailing spaces are stripped on load)
+CA_DATE     = "Date"
 CA_CARDNUM  = "Card number"
 CA_NAME     = "Name"
 CA_COMPANY  = "Company"
 CA_RETURNED = "Returned"
-REQUIRED_CA_COLS = [CA_CARDNUM, CA_NAME, CA_COMPANY, CA_RETURNED]
+
+REQUIRED_CA_COLS = [
+    CA_DATE,
+    CA_CARDNUM,
+    CA_NAME,
+    CA_COMPANY,
+    CA_RETURNED,]
 
 # Access Log columns
 AL_NAME  = "Name"
@@ -250,13 +257,19 @@ def smart_match(card_name: str, visitor_name: str) -> bool:
 
 def find_card_for_visitor(
     visitor_name: str,
+    visitor_date,
     card_df: pd.DataFrame,
 ) -> tuple[int | None, str | None]:
     """
     Search Card Allocation for a row whose Name matches visitor_name.
     Returns (card_number, matched_card_name) or (None, None).
     """
-    for _, row in card_df.iterrows():
+  visitor_date = pd.to_datetime(visitor_date).date()
+
+same_day_cards = card_df[
+    pd.to_datetime(card_df[CA_DATE]).dt.date == visitor_date
+]
+    for _, row in same_day_cards.iterrows():
         card_name = row[CA_NAME]
         if pd.isna(card_name) or str(card_name).strip() == "":
             continue
@@ -267,15 +280,27 @@ def find_card_for_visitor(
 
 def find_access_record(
     card_no: int,
+    visit_date,
     access_df: pd.DataFrame,
 ) -> pd.Series | None:
     """
     Locate the Access Log row whose Name column equals "{card_no} VISITOR".
     Returns the first matching row Series, or None.
     """
-    target  = f"{card_no} VISITOR"
-    matches = access_df[access_df[AL_NAME].astype(str).str.strip() == target]
-    return None if matches.empty else matches.iloc[0]
+    target = f"{card_no} VISITOR"
+
+visit_date = pd.to_datetime(visit_date).date()
+
+matches = access_df[
+    (access_df[AL_NAME].astype(str).str.strip() == target)
+    &
+    (
+        pd.to_datetime(access_df[AL_DATE]).dt.date
+        == visit_date
+    )
+]
+
+return None if matches.empty else matches.iloc[0]
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -354,9 +379,17 @@ def reconcile(xl: pd.ExcelFile) -> dict:
         (card_df[CA_CARDNUM].astype(str).str.strip().str.isnumeric())
     ].copy()
     card_df[CA_CARDNUM] = card_df[CA_CARDNUM].astype(int)
+  card_df[CA_DATE] = pd.to_datetime(
+    card_df[CA_DATE],
+    errors="coerce"
+)
 
     # Normalise Access Log Name column for reliable lookup
     access_df[AL_NAME] = access_df[AL_NAME].astype(str).str.strip()
+access_df[AL_DATE] = pd.to_datetime(
+    access_df[AL_DATE],
+    errors="coerce"
+)
 
     # ── 2-5. Row-by-row reconciliation ───────────────────────────────────────
     report_rows:     list[dict] = []
@@ -367,19 +400,28 @@ def reconcile(xl: pd.ExcelFile) -> dict:
 
     for idx, vrow in visitor_df.iterrows():
         visitor_name = str(vrow[VR_VISITOR]).strip()
+      visitor_date = vrow[VR_DATE]
 
         # Track occurrences for duplicate detection
         vn_key = _normalise(visitor_name)
         duplicate_check.setdefault(vn_key, []).append(idx)
 
         # STEP 1 & 2 — match visitor → card number
-        card_no, matched_card_name = find_card_for_visitor(visitor_name, card_df)
+        card_no, matched_card_name = find_card_for_visitor(
+    visitor_name,
+    visitor_date,
+    card_df,
+)
 
         check_in = check_out = duration = ""
 
         if card_no is not None:
             # STEP 3 & 4 — locate Access Log record
-            acc_row = find_access_record(card_no, access_df)
+           acc_row = find_access_record(
+    card_no,
+    visitor_date,
+    access_df,
+)
 
             if acc_row is None:
                 card_not_in_log.append({
